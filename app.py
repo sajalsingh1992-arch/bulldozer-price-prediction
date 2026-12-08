@@ -19,10 +19,10 @@ st.set_page_config(
     layout="wide"
 )
 
-# Replace with your actual Hugging Face username
 MODEL_REPO_ID = "sajalsingh-09/bulldozer-price-prediction"
-
 MODEL_FILENAME = "best_bulldozer_model.pkl"
+
+NOT_SPECIFIED = "Not specified"
 
 
 # --------------------------------------------------
@@ -87,33 +87,67 @@ st.markdown("""
 
 
 # --------------------------------------------------
-# 4. MODEL LOADING
+# 4. MODEL LOADING (cached once per server process)
 # --------------------------------------------------
 
-@st.cache_resource
-def load_model():
+@st.cache_resource(show_spinner=False)
+def load_assets():
+    """
+    Download and unpickle the model ONCE, and precompute everything
+    derived from it (feature list, dropdown options), so none of that
+    work is repeated on later reruns.
+    """
 
     model_path = hf_hub_download(
         repo_id=MODEL_REPO_ID,
         filename=MODEL_FILENAME
     )
 
-    return joblib.load(model_path)
+    model = joblib.load(model_path)
 
+    # We only ever predict one row at a time. Spinning up a thread pool
+    # for every single-row prediction wastes CPU, so force n_jobs=1.
+    final_step = model[-1]
+    if hasattr(final_step, "n_jobs"):
+        final_step.n_jobs = 1
 
-if MODEL_REPO_ID.startswith("YOUR_USERNAME"):
+    preprocessor = model.named_steps["preprocessor"]
 
-    st.error(
-        "Please enter your actual Hugging Face repository ID "
-        "in MODEL_REPO_ID."
+    transformers = {
+        name: columns
+        for name, _, columns in preprocessor.transformers_
+    }
+
+    categorical_cols = list(transformers["cat"])
+
+    encoder = (
+        preprocessor
+        .named_transformers_["cat"]
+        .named_steps["encoder"]
     )
-    st.stop()
+
+    # Dropdown options for every categorical column, built once.
+    category_options = {}
+
+    for column, categories in zip(categorical_cols, encoder.categories_):
+
+        values = sorted(
+            str(value)
+            for value in categories
+            if str(value) != "Missing"
+        )
+
+        category_options[column] = [NOT_SPECIFIED] + values
+
+    feature_columns = list(preprocessor.feature_names_in_)
+
+    return model, feature_columns, category_options
 
 
 try:
 
     with st.spinner("Loading trained Random Forest model..."):
-        model = load_model()
+        model, feature_columns, category_options = load_assets()
 
 except Exception as e:
 
@@ -122,53 +156,12 @@ except Exception as e:
     st.stop()
 
 
-# --------------------------------------------------
-# 5. ACCESS TRAINED PREPROCESSING
-# --------------------------------------------------
-
-preprocessor = model.named_steps["preprocessor"]
-
-transformers = {
-    name: columns
-    for name, transformer, columns in preprocessor.transformers_
-}
-
-categorical_cols = list(transformers["cat"])
-numerical_cols = list(transformers["num"])
-
-feature_columns = list(preprocessor.feature_names_in_)
-
-encoder = (
-    preprocessor
-    .named_transformers_["cat"]
-    .named_steps["encoder"]
-)
-
-
-# --------------------------------------------------
-# 6. CATEGORY OPTIONS FROM TRAINED ENCODER
-# --------------------------------------------------
-
 def get_category_options(column):
-
-    if column not in categorical_cols:
-        return ["Not specified"]
-
-    index = categorical_cols.index(column)
-
-    categories = encoder.categories_[index]
-
-    options = [
-        str(value)
-        for value in categories
-        if str(value) != "Missing"
-    ]
-
-    return ["Not specified"] + sorted(options)
+    return category_options.get(column, [NOT_SPECIFIED])
 
 
 # --------------------------------------------------
-# 7. APPLICATION INTRODUCTION
+# 5. APPLICATION INTRODUCTION
 # --------------------------------------------------
 
 st.subheader("Equipment Specifications")
@@ -182,7 +175,7 @@ st.divider()
 
 
 # --------------------------------------------------
-# 8. USER INPUT FORM
+# 6. USER INPUT FORM
 # --------------------------------------------------
 
 with st.form("prediction_form"):
@@ -296,7 +289,7 @@ with st.form("prediction_form"):
 
 
 # --------------------------------------------------
-# 9. CREATE INPUT DATAFRAME
+# 7. CREATE INPUT DATAFRAME
 # --------------------------------------------------
 
 def create_input_data():
@@ -320,10 +313,7 @@ def create_input_data():
         "saleDayOfWeek": sale_date.weekday(),
         "saleDayOfYear": sale_date.timetuple().tm_yday,
         "saleQuarter": (sale_date.month - 1) // 3 + 1,
-        "MachineAge": max(
-            0,
-            sale_date.year - year_made
-        )
+        "MachineAge": max(0, sale_date.year - year_made)
     }
 
     for column, value in numerical_values.items():
@@ -354,7 +344,7 @@ def create_input_data():
 
             input_data[column] = (
                 np.nan
-                if value == "Not specified"
+                if value == NOT_SPECIFIED
                 else value
             )
 
@@ -365,7 +355,7 @@ def create_input_data():
 
 
 # --------------------------------------------------
-# 10. MAKE PREDICTION
+# 8. MAKE PREDICTION (only runs when the button is clicked)
 # --------------------------------------------------
 
 if submit:
@@ -377,6 +367,8 @@ if submit:
         prediction = model.predict(input_df)[0]
 
         prediction = max(0, float(prediction))
+
+        machine_age = max(0, sale_date.year - year_made)
 
         st.divider()
 
@@ -393,11 +385,6 @@ if submit:
 
         with col2:
 
-            machine_age = max(
-                0,
-                sale_date.year - year_made
-            )
-
             st.metric(
                 "Machine Age",
                 f"{machine_age} Years"
@@ -409,9 +396,10 @@ if submit:
 
         with st.expander("View Input Data"):
 
+            # Shown vertically (feature -> value): easier to read than one
+            # very wide row. astype(str) avoids mixed-type Arrow warnings.
             st.dataframe(
-                input_df,
-                use_container_width=True
+                input_df.T.rename(columns={0: "Value"}).astype(str)
             )
 
         st.info(
@@ -426,7 +414,7 @@ if submit:
 
 
 # --------------------------------------------------
-# 11. MODEL INFORMATION
+# 9. MODEL INFORMATION
 # --------------------------------------------------
 
 st.divider()
